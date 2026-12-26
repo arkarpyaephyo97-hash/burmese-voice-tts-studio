@@ -1,6 +1,6 @@
 # Burmese Voice TTS Studio
 
-A high-performance Burmese text-to-speech (TTS) web studio built with **React**, **TypeScript**, **Vite**, and **Express**, powered by **Google Gemini 2.5 Flash**. It features parallel segment prefetching, persistent client-side audio caching, custom pronunciation rules, real-time audio controls, subtitle export, and multi-track WAV mastering.
+A high-performance Burmese text-to-speech (TTS) web studio built with **React**, **TypeScript**, **Vite**, and **Express**, powered by **Google Gemini 3.8 Flash TTS**. It features parallel segment prefetching, persistent client-side audio caching, custom pronunciation rules, real-time audio controls, subtitle export, and multi-track WAV mastering.
 
 ---
 
@@ -20,7 +20,7 @@ A high-performance Burmese text-to-speech (TTS) web studio built with **React**,
 
 - **Frontend:** React, TypeScript, Vite, Web Audio API, IndexedDB
 - **Backend:** Express (`server.ts`), TypeScript
-- **AI / TTS:** Google Gemini 2.5 Flash API
+- **AI / TTS:** Google Gemini 3.8 Flash TTS API (`gemini-3.8-flash-lite-tts` primary, `gemini-3.8-flash-tts` fallback)
 
 ---
 
