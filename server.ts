@@ -16,9 +16,6 @@ const audioAi = new GoogleGenAI({
   apiVersion: "v1beta",
   httpOptions: {
     apiVersion: "v1beta",
-    headers: {
-      "User-Agent": "aistudio-build",
-    },
   },
 });
 
@@ -33,8 +30,8 @@ const modelCooldownUntil = new Map<string, { until: number; message: string }>()
 /**
  * Formats Burmese/mixed transcript for Gemini 3.8 TTS:
  * - Strips invisible zero-width characters & normalizes NFC.
- * - Converts legacy `<short pause>` tags to Gemini `[short pause]` bracket syntax.
- * - Injects `[short pause]` after internal Burmese sentence delimiters (။)
+ * - Normalizes any `[short pause]` tags to Gemini `<short pause>` angle-bracket syntax.
+ * - Injects `<short pause>` after internal Burmese sentence delimiters (။)
  *   while avoiding duplicate tags or trailing end-of-chunk dead air.
  */
 function formatBurmeseTranscriptForTts(rawText: string): string {
@@ -42,13 +39,13 @@ function formatBurmeseTranscriptForTts(rawText: string): string {
     .replace(/[\u200B-\u200D\uFEFF]/g, "")
     .normalize("NFC")
     .trim()
-    // Normalize any legacy angle-bracket pause tags to square-bracket vocal cues
-    .replace(/<(short|medium|long)\s+pause>/gi, "[$1 pause]");
+    // Normalize any square-bracket pause tags to angle-bracket vocal cues
+    .replace(/\[(short|medium|long)\s+pause\]/gi, "<$1 pause>");
 
-  // Inject [short pause] after ။ when followed by more spoken content (not at end of chunk)
+  // Inject <short pause> after ။ when followed by more spoken content (not at end of chunk)
   const withPauses = cleaned.replace(
-    /။(?!\s*\[(?:short|medium|long)\s+pause\])(?=\s*\S)/g,
-    "။ [short pause] "
+    /။(?!\s*<(?:short|medium|long)\s+pause>)(?=\s*\S)/g,
+    "။ <short pause> "
   );
 
   return withPauses.replace(/[ \t]{2,}/g, " ").trim();
@@ -82,8 +79,8 @@ function isDailyOrLongQuotaExhausted(status: number, message: string): {
   const parsedMs = parseRetryDelayMs(message);
   const mentionsDaily = /per day|daily|quota exceeded/i.test(message);
   if (mentionsDaily || (parsedMs !== null && parsedMs > 15_000)) {
-    // Cap cooldown to 30 minutes max so server recovers automatically if the user upgrades their API key tier
-    const cooldownMs = Math.min(parsedMs ?? 15 * 60 * 1000, 30 * 60 * 1000);
+    // Respect upstream retry delay; default to 6h for daily quota exhaustion without a delay
+    const cooldownMs = parsedMs ?? (mentionsDaily ? 6 * 60 * 60 * 1000 : 15 * 60 * 1000);
     return { isQuotaExhausted: true, cooldownMs };
   }
   return { isQuotaExhausted: false, cooldownMs: 0 };
@@ -156,11 +153,20 @@ app.use(express.json({ limit: "2mb" }));
 
 // Health check endpoint
 app.get("/api/health", (_req, res) => {
+  const now = Date.now();
+  const activeCooldowns: Record<string, number> = {};
+  for (const [model, entry] of modelCooldownUntil.entries()) {
+    if (entry.until > now) {
+      activeCooldowns[model] = Math.ceil((entry.until - now) / 1000);
+    }
+  }
+
   res.json({
     ok: true,
     hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
     primaryModel: PRIMARY_TTS_MODEL,
     fallbackModel: FALLBACK_TTS_MODEL,
+    cooldownSeconds: activeCooldowns,
   });
 });
 
@@ -211,7 +217,6 @@ app.post("/api/tts", async (req, res) => {
     const now = Date.now();
     const cooldown = modelCooldownUntil.get(modelName);
     if (cooldown && cooldown.until > now) {
-      // Skip models currently on daily/quota cooldown without hammering the upstream API
       if (!lastError) {
         lastError = {
           status: 429,
@@ -259,7 +264,9 @@ app.post("/api/tts", async (req, res) => {
             message: errMessage,
           });
           console.log(
-            `Model ${modelName} reached daily/rate quota (429); cooling down and failing over.`
+            `Model ${modelName} reached daily/rate quota (429); cooling down for ${Math.round(
+              quotaCheck.cooldownMs / 1000
+            )}s and failing over.`
           );
           break;
         }
