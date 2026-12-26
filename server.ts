@@ -10,7 +10,7 @@ dotenv.config();
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-// Initialize GoogleGenAI pinned to v1beta for Gemini 3.8 Flash TTS Interactions API
+// Initialize GoogleGenAI pinned to v1beta for Gemini 3.8 Flash TTS
 const audioAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY || "",
   apiVersion: "v1beta",
@@ -24,25 +24,47 @@ const FALLBACK_TTS_MODEL = "gemini-3.8-flash-tts";
 const DEFAULT_NARRATION_STYLE = "calm and clear narration";
 const MAX_TTS_CHARS = 3200;
 
+// In-memory per-IP rate limiting for /api/tts
+const requestBuckets = new Map<string, { count: number; resetAt: number }>();
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 20;
+
 // Track per-model rate-limit cooldowns (epoch ms) so exhausted models aren't repeatedly hammered
 const modelCooldownUntil = new Map<string, { until: number; message: string }>();
 
+function checkRateLimit(req: express.Request): boolean {
+  const key = req.ip || "local";
+  const now = Date.now();
+  const bucket = requestBuckets.get(key);
+
+  if (!bucket || bucket.resetAt <= now) {
+    requestBuckets.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return true;
+  }
+
+  if (bucket.count >= RATE_LIMIT_MAX_REQUESTS) {
+    return false;
+  }
+
+  bucket.count += 1;
+  return true;
+}
+
 /**
  * Formats Burmese/mixed transcript for Gemini 3.8 TTS:
- * - Strips invisible zero-width characters & normalizes NFC.
- * - Normalizes any `[short pause]` tags to Gemini `<short pause>` angle-bracket syntax.
+ * - Strips only zero-width spaces (\u200B) and BOM (\uFEFF), preserving ZWJ (\u200D) and ZWNJ (\u200C).
+ * - Normalizes Unicode NFC.
+ * - Normalizes square-bracket pause tags to Gemini `<short pause>` angle-bracket syntax.
  * - Injects `<short pause>` after internal Burmese sentence delimiters (။)
  *   while avoiding duplicate tags or trailing end-of-chunk dead air.
  */
 function formatBurmeseTranscriptForTts(rawText: string): string {
   const cleaned = rawText
-    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/[\u200B\uFEFF]/g, "")
     .normalize("NFC")
     .trim()
-    // Normalize any square-bracket pause tags to angle-bracket vocal cues
     .replace(/\[(short|medium|long)\s+pause\]/gi, "<$1 pause>");
 
-  // Inject <short pause> after ။ when followed by more spoken content (not at end of chunk)
   const withPauses = cleaned.replace(
     /။(?!\s*<(?:short|medium|long)\s+pause>)(?=\s*\S)/g,
     "။ <short pause> "
@@ -77,12 +99,17 @@ function isDailyOrLongQuotaExhausted(status: number, message: string): {
     return { isQuotaExhausted: false, cooldownMs: 0 };
   }
   const parsedMs = parseRetryDelayMs(message);
-  const mentionsDaily = /per day|daily|quota exceeded/i.test(message);
-  if (mentionsDaily || (parsedMs !== null && parsedMs > 15_000)) {
-    // Respect upstream retry delay; default to 6h for daily quota exhaustion without a delay
-    const cooldownMs = parsedMs ?? (mentionsDaily ? 6 * 60 * 60 * 1000 : 15 * 60 * 1000);
+  const mentionsDaily = /per day|daily|rpd/i.test(message);
+
+  if (mentionsDaily) {
+    const cooldownMs = parsedMs ?? 6 * 60 * 60 * 1000;
     return { isQuotaExhausted: true, cooldownMs };
   }
+
+  if (parsedMs !== null && parsedMs > 15_000) {
+    return { isQuotaExhausted: true, cooldownMs: parsedMs };
+  }
+
   return { isQuotaExhausted: false, cooldownMs: 0 };
 }
 
@@ -92,9 +119,8 @@ async function synthesizeWithModel(
   resolvedVoice: string,
   resolvedStyle: string
 ): Promise<{ data: string; mimeType: string }> {
-  const textBlock = resolvedStyle
+  const textPart = resolvedStyle
     ? {
-        type: "text" as const,
         text: formattedText,
         annotations: [
           {
@@ -103,49 +129,36 @@ async function synthesizeWithModel(
           },
         ],
       }
-    : {
-        type: "text" as const,
-        text: formattedText,
-      };
+    : { text: formattedText };
 
-  const interaction = await audioAi.interactions.create({
+  const isCustomVoiceId = resolvedVoice.startsWith("voice_");
+  const voiceConfig = isCustomVoiceId
+    ? { voice: resolvedVoice }
+    : { prebuiltVoiceConfig: { voiceName: resolvedVoice } };
+
+  const response = await audioAi.models.generateContent({
     model,
-    input: [textBlock],
-    response_format: {
-      type: "audio",
+    contents: [{ role: "user", parts: [textPart] }],
+    config: {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        voiceConfig,
+      },
     },
-    generation_config: {
-      speech_config: [{ voice: resolvedVoice }],
-    },
-    store: false,
   });
 
-  // Read base64 RIFF WAV audio directly from interaction.output_audio
-  let outputAudio = interaction.output_audio;
+  const parts = response.candidates?.[0]?.content?.parts ?? [];
+  const audioPart = parts.find(
+    (p: any) => p.inlineData?.data && typeof p.inlineData.data === "string"
+  );
 
-  // Fallback check across model_output steps if convenience property is omitted
-  if (!outputAudio?.data && Array.isArray(interaction.steps)) {
-    for (let i = interaction.steps.length - 1; i >= 0; i--) {
-      const step = interaction.steps[i];
-      if (step.type === "model_output" && Array.isArray(step.content)) {
-        const audioBlock = step.content.find(
-          (c) => c.type === "audio" && "data" in c && typeof c.data === "string"
-        );
-        if (audioBlock && audioBlock.type === "audio" && audioBlock.data) {
-          outputAudio = audioBlock;
-          break;
-        }
-      }
-    }
-  }
-
-  if (!outputAudio?.data) {
+  if (!audioPart?.inlineData?.data) {
     throw new Error(`Model ${model} returned an empty audio payload`);
   }
 
   return {
-    data: outputAudio.data,
-    mimeType: outputAudio.mime_type || "audio/wav",
+    data: audioPart.inlineData.data,
+    mimeType: audioPart.inlineData.mimeType || "audio/wav",
   };
 }
 
@@ -170,8 +183,15 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
-// API endpoint for Text-to-Speech generation via Gemini 3.8 Flash Lite TTS Interactions API (v1beta)
+// API endpoint for Text-to-Speech generation via Gemini 3.8 Flash TTS GenerateContent API (v1beta)
 app.post("/api/tts", async (req, res) => {
+  if (!checkRateLimit(req)) {
+    return res.status(429).json({
+      error: "Too many requests. Please wait a moment and try again.",
+      code: "CLIENT_RATE_LIMIT",
+    });
+  }
+
   const { text, voice, voiceId, style } = req.body ?? {};
 
   if (!process.env.GEMINI_API_KEY?.trim()) {
@@ -203,9 +223,7 @@ app.post("/api/tts", async (req, res) => {
 
   // Allow explicit empty string to omit style, otherwise default to calm and clear narration
   const resolvedStyle =
-    typeof style === "string"
-      ? style.trim()
-      : DEFAULT_NARRATION_STYLE;
+    typeof style === "string" ? style.trim() : DEFAULT_NARRATION_STYLE;
 
   const formattedBurmeseText = formatBurmeseTranscriptForTts(text);
   const candidateModels = [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL];
